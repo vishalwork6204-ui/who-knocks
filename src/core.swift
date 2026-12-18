@@ -12,7 +12,7 @@ let baselinePath = base + "/baseline.json", trustPath = base + "/trusted.json", 
 let fm = FileManager.default
 
 struct Row: Codable { var icon, label, value, sub: String }
-struct Action: Codable { var kind: String; var button: String; var warning: String; var pid: Int32 = 0; var path = ""; var extra = "" }
+struct Action: Codable { var kind: String; var button: String; var warning: String; var pid: Int32 = 0; var path = ""; var extra = ""; var hash = "" }
 struct Alert: Codable {
   var level: String            // red or amber
   var icon, title: String
@@ -103,9 +103,48 @@ func appName(_ path: String) -> String {
 let generic = "^(python[0-9.]*|node|ruby|perl[0-9.]*|php[0-9.]*|java|bun|deno|tclsh[0-9.]*|sh|bash|zsh|dash|ksh|osascript|nc|ncat|socat|ssh|sshd.*|httpd|launchd|smbd|screensharingd|ARDAgent|swift.*)$"
 func isGeneric(_ path: String) -> Bool { match((path as NSString).lastPathComponent, generic) != nil }
 
-struct Prog { var pid: Int32; var path, name, task, folder, user, parent: String; var maker: Maker
+// The real argument list of a process. Text from ps is ambiguous because arguments can contain spaces.
+func arguments(_ pid: Int32) -> [String]? {
+  var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid], size = 0
+  guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > 4 else { return nil }
+  var b = [UInt8](repeating: 0, count: size)
+  guard sysctl(&mib, 3, &b, &size, nil, 0) == 0, size > 4 else { return nil }
+  let argc = b.withUnsafeBytes { Int($0.loadUnaligned(as: Int32.self)) }
+  var i = 4
+  while i < size && b[i] != 0 { i += 1 }        // program path
+  while i < size && b[i] == 0 { i += 1 }        // padding
+  var out: [String] = []
+  while out.count < argc && i < size { let s = i; while i < size && b[i] != 0 { i += 1 }; out.append(String(decoding: b[s..<i], as: UTF8.self)); i += 1 }
+  return out.count == argc ? out : nil
+}
+// Works out which code an interpreter is running. id is nil when that cannot be pinned down, and then it cannot be trusted.
+func script(_ path: String, _ argv: [String], _ folder: String) -> (task: String, id: String?) {
+  let tool = (path as NSString).lastPathComponent, whole = sha(Data(argv.joined(separator: "\0").utf8))
+  if match(tool, "^(nc|ncat|socat|ssh|sshd.*|httpd|launchd|smbd|screensharingd|ARDAgent)$") != nil { return ("", whole) }
+  let python = tool.lowercased().hasPrefix("python"), shell = match(tool, "^(sh|bash|zsh|dash|ksh)$") != nil
+  let takesValue: Set<String> = python ? ["-W", "-X", "-Q", "--check-hash-based-pycs"] : shell ? ["-o", "-O", "+o", "+O", "--rcfile", "--init-file"]
+    : ["-r", "--require", "--import", "--loader", "--experimental-loader", "-I", "-C", "-cp", "-classpath", "--class-path", "-p", "--module-path", "-l", "-d"]
+  var i = 1
+  while i < argv.count {
+    let a = argv[i]
+    if python && match(a, "^-[A-Za-z]*m$") != nil { return (i + 1 < argv.count ? "module " + argv[i + 1] : "", nil) }
+    if (python || shell) && match(a, "^-[A-Za-z]*c$") != nil { return ("inline code", whole) }
+    if !python && !shell && ["-e", "-E", "--eval", "--print"].contains(a) { return ("inline code", whole) }
+    if a == "--" { i += 1; break }
+    if !a.hasPrefix("-") && !a.hasPrefix("+") { break }
+    i += takesValue.contains(a) ? 2 : 1
+  }
+  guard i < argv.count else { return ("", nil) }
+  let file = argv[i].hasPrefix("/") ? argv[i] : folder + "/" + argv[i]
+  guard let d = fm.contents(atPath: file) else { return (argv[i], nil) }
+  return (argv[i], whole + "|" + sha(d))
+}
+
+struct Prog { var pid: Int32; var path, name, task, folder, user, parent: String; var maker: Maker; var codeID: String? = nil
+  var trustable: Bool { !path.isEmpty && (!isGeneric(path) || codeID != nil) }
   var key: String {
-    if isGeneric(path) { return "cmd:\(path)|\(task)|\(folder)" }
+    if path.isEmpty { return "unknown:\(name)|\(folder)" }     // never let unidentified programs share one identity
+    if isGeneric(path) { return "cmd:\(path)|\(codeID ?? "unidentified " + task)|\(folder)" }
     if maker.signed { return "app:\(maker.team)|\(maker.ident)" }
     let h = (try? Data(contentsOf: URL(fileURLWithPath: path), options: .alwaysMapped)).map(sha) ?? "unreadable"
     return "file:\(path)|\(h)"
@@ -115,15 +154,11 @@ struct Prog { var pid: Int32; var path, name, task, folder, user, parent: String
 }
 func prog(_ pid: Int32, _ fallback: String) -> Prog {
   let path = exePath(pid)
-  var task = "", folder = "", parent = ""
+  var task = "", folder = "", parent = "", code: String?
   if !path.isEmpty && isGeneric(path) {
     // Only the script or module name is shown. Other arguments can hold passwords.
-    let a = ps(pid, "args").split(separator: " ").map(String.init).dropFirst()
-    if let i = a.firstIndex(of: "-m"), i + 1 < a.endIndex { task = a[i + 1] }
-    else if a.contains("-c") || a.contains("-e") { task = "inline code" }
-    else if let s = a.first(where: { !$0.hasPrefix("-") }) { task = s }
-    task = clean(task, 80)
     if let o = run("/usr/sbin/lsof", ["-a", "-p", "\(pid)", "-d", "cwd", "-Fn"]) { folder = lines(o.text).first { $0.hasPrefix("n/") }.map { String($0.dropFirst()) } ?? "" }
+    if let a = arguments(pid) { (task, code) = script(path, a, folder); task = clean(task, 80) }
   }
   var up = Int32(ps(pid, "ppid")) ?? 0, hops = 0
   while up > 1 && hops < 12 {
@@ -133,5 +168,5 @@ func prog(_ pid: Int32, _ fallback: String) -> Prog {
   let name = path.isEmpty ? clean(fallback, 60) : appName(path)
   if parent == name { parent = "" }
   return Prog(pid: pid, path: path, name: name, task: task, folder: folder, user: ps(pid, "user"), parent: parent,
-              maker: path.isEmpty ? Maker(name: "unknown maker", apple: false, signed: false, team: "", ident: "") : maker(path))
+              maker: path.isEmpty ? Maker(name: "unknown maker", apple: false, signed: false, team: "", ident: "") : maker(path), codeID: code)
 }

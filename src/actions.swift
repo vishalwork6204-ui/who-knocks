@@ -16,11 +16,23 @@ func stop(_ pid: Int32, _ path: String) -> Bool {
   if kill(pid, SIGKILL) != 0 && errno == EPERM { _ = admin(["/bin/kill", "-KILL", "\(pid)"]) }
   usleep(500_000); return !alive(pid, path)
 }
+// Anything that changes the Mac is confirmed, and the exact target is shown, whatever the saved alert says.
+func needsConfirm(_ a: Action) -> Bool { !["settings", "reveal"].contains(a.kind) }
+func confirmText(_ a: Action) -> String { a.warning + (a.path.isEmpty ? "" : "\n\nTarget: " + clean(a.path, 300)) }
+func realKind(_ p: String) -> mode_t? { var s = stat(); return lstat(p, &s) == 0 ? s.st_mode & S_IFMT : nil }   // does not follow links
+func directChild(_ p: String, of dirs: [String], ending: String) -> Bool {
+  let n = p as NSString; return dirs.contains(n.deletingLastPathComponent) && n.lastPathComponent.hasSuffix(ending) && n.standardizingPath == p && !p.contains("//")
+}
+let rootQuarantine = "/private/var/whoknocks-quarantine"     // only an administrator can change this folder
 func quarantine(_ path: String) -> Bool {
   let f = DateFormatter(); f.dateFormat = "yyyyMMdd-HHmmss"
-  let dest = quarantineDir + "/" + f.string(from: Date()) + "-" + (path as NSString).lastPathComponent
-  if (try? fm.moveItem(atPath: path, toPath: dest)) == nil { _ = admin(["/bin/mv", "-n", path, dest]) }
-  let ok = !fm.fileExists(atPath: path) && fm.fileExists(atPath: dest)
+  let name = f.string(from: Date()) + "-" + (path as NSString).lastPathComponent
+  var dest = quarantineDir + "/" + name
+  if realKind(base) != S_IFDIR || realKind(quarantineDir) != S_IFDIR || (try? fm.moveItem(atPath: path, toPath: dest)) == nil {
+    dest = rootQuarantine + "/" + name
+    _ = admin(["/bin/sh", "-c", "[ ! -L \"$0\" ] && [ ! -L \"$1\" ] && /bin/mkdir -p \"$0\" && /bin/mv -n \"$1\" \"$0/$2\"", rootQuarantine, path, name])
+  }
+  let ok = realKind(path) == nil && realKind(dest) != nil
   if ok { log("BLOCK", "Moved \(path) to \(dest)") }
   return ok
 }
@@ -39,15 +51,23 @@ func perform(_ a: Action) -> (Bool, String) {
     return blocked ? (true, "Stopped, and the firewall now refuses incoming connections to it.")
                    : (false, "Stopped, but the firewall rule was not added. If it starts again, other devices can still reach it.")
   case "startup":
-    let allowed = ["/Library/LaunchDaemons/", "/Library/LaunchAgents/", home + "/Library/LaunchAgents/"]
-    guard allowed.contains(where: { a.path.hasPrefix($0) }), !a.path.contains("/../") else { return (false, "Not blocked: unexpected file location.") }
-    let label = (NSDictionary(contentsOfFile: a.path)?["Label"] as? String) ?? a.extra
-    let sys = a.path.hasPrefix("/Library/LaunchDaemons/"), target = (sys ? "system/" : "gui/\(getuid())/") + label
-    if sys { _ = admin(["/bin/launchctl", "bootout", target]) } else { _ = run("/bin/launchctl", ["bootout", target]) }
-    let moved = quarantine(a.path), running = run("/bin/launchctl", ["print", target])?.code == 0
-    if moved && !running { return (true, "Stopped, and removed from automatic start. The file is kept safely and can be put back.") }
-    return (false, moved ? "Removed from automatic start, but it is still running until you restart the Mac." : "It could not be removed.")
+    let dirs = ["/Library/LaunchDaemons", "/Library/LaunchAgents", home + "/Library/LaunchAgents"]
+    guard directChild(a.path, of: dirs, ending: ".plist"), realKind(a.path) == S_IFREG else { return (false, "Not blocked: unexpected file location.") }
+    guard (a.path as NSString).lastPathComponent != "com.local.whoknocks.plist" else { return (false, "Not blocked: this is Who Knocks itself.") }
+    guard fileHash(a.path) == a.hash else { return (false, "Not blocked: the file changed after this warning. A new warning will follow.") }
+    let label = NSDictionary(contentsOfFile: a.path)?["Label"] as? String ?? "", sys = a.path.hasPrefix("/Library/LaunchDaemons/")
+    let target = (sys ? "system/" : "gui/\(getuid())/") + label
+    // The file can claim any label, so only stop a loaded job that really came from this file.
+    func job() -> String? { label.isEmpty ? nil : run("/bin/launchctl", ["print", target]).flatMap { o in o.code == 0 && lines(o.text).contains { $0.trimmingCharacters(in: .whitespaces) == "path = " + a.path } ? o.text : nil } }
+    let before = job(), pid = before.flatMap { match($0, "\\n\\s*pid = (\\d+)") }.flatMap { Int32($0[1]) }, exe = pid.map(exePath) ?? ""
+    if before != nil { if sys { _ = admin(["/bin/launchctl", "bootout", target]) } else { _ = run("/bin/launchctl", ["bootout", target]) } }
+    guard quarantine(a.path) else { return (false, "It could not be removed.") }
+    if let p = pid, !exe.isEmpty { for _ in 0..<30 where alive(p, exe) { usleep(100_000) } }
+    if job() != nil || (pid != nil && !exe.isEmpty && alive(pid!, exe)) { return (false, "Removed from automatic start, but it is still running. Restart the Mac to stop it.") }
+    return before != nil ? (true, "Stopped, and removed from automatic start. The file is kept safely and can be put back.")
+      : (true, "Removed from automatic start. It was not loaded from this file. If you think a copy is running, restart the Mac.")
   case "app":
+    guard directChild(a.path, of: ["/Applications", home + "/Applications"], ending: ".app"), realKind(a.path) == S_IFDIR else { return (false, "Not blocked: unexpected app location.") }
     for l in lines(run("/bin/ps", ["-axo", "pid="])?.text ?? "") {
       if let pid = Int32(l.trimmingCharacters(in: .whitespaces)) { let p = exePath(pid); if p.hasPrefix(a.path + "/") { _ = stop(pid, p) } }
     }
@@ -60,7 +80,9 @@ func perform(_ a: Action) -> (Bool, String) {
   case "firewall":
     _ = admin(["/usr/libexec/ApplicationFirewall/socketfilterfw", "--setglobalstate", "on"])
     return (run("/usr/libexec/ApplicationFirewall/socketfilterfw", ["--getglobalstate"])?.text ?? "").contains("enabled") ? (true, "The firewall is on again.") : (false, "The firewall is still off.")
-  case "settings": settings(a.path); return (true, "System Settings is open. Make the change there.")
+  case "settings":
+    guard match(a.path, "^com\\.apple\\.[A-Za-z.-]+$") != nil else { return (false, "Unknown settings page.") }
+    settings(a.path); return (true, "System Settings is open. Make the change there.")
   case "reveal": NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: a.path)]); return (true, "The file is shown in Finder.")
   default: return (false, "Unknown action.")
   }

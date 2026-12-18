@@ -42,15 +42,28 @@ func sockets() -> [Sock]? {
   // whoknocks.sh passes the list in. macOS gives this program an empty list if it asks for it directly.
   let text = String(decoding: FileHandle.standardInput.readDataToEndOfFile(), as: UTF8.self)
   guard text.contains("Local Address") else { return nil }
-  return lines(text).compactMap { l in
-    guard let m = match(l, "^tcp\\S*\\s+\\d+\\s+\\d+\\s+(\\S+)\\.(\\d+|\\*)\\s+(\\S+)\\.(\\d+|\\*)\\s+(LISTEN|ESTABLISHED)\\s+\\d+\\s+\\d+\\s+\\d+\\s+\\d+\\s+(.*?):(\\d+)\\s+[0-9a-f]{5}\\s") else { return nil }
+  var unread = 0
+  let found: [Sock] = lines(text).compactMap { l in
+    guard let m = match(l, "^tcp\\S*\\s+\\d+\\s+\\d+\\s+(\\S+)\\.(\\d+|\\*)\\s+(\\S+)\\.(\\d+|\\*)\\s+(LISTEN|ESTABLISHED)\\s+\\d+\\s+\\d+\\s+\\d+\\s+\\d+\\s+(.*):(\\d+)\\s+[0-9a-f]{5}\\s+[0-9a-f]{8}\\s+[0-9a-f]{16}\\s+[0-9a-f]{8}\\s+[0-9a-f]{8}\\s+\\d+\\s+\\d+\\s+[0-9a-f]+\\s*$") else {
+      if match(l, "^tcp.*\\s(LISTEN|ESTABLISHED)\\s") != nil { unread += 1 }
+      return nil
+    }
     return Sock(local: m[1], lport: m[2], remote: m[3], state: m[5], name: m[6], pid: Int32(m[7]) ?? 0)
   }
+  // A line that cannot be read could be hiding something, so the whole check counts as failed.
+  return unread == 0 ? found : nil
+}
+// A program chooses its own name, so check the name in the list belongs to that process number.
+func sameProcess(_ s: Sock) -> Bool {
+  var b = [CChar](repeating: 0, count: 256); proc_name(s.pid, &b, 256)
+  let real = [String(cString: b), (exePath(s.pid) as NSString).lastPathComponent, (ps(s.pid, "ucomm"))].filter { !$0.isEmpty }
+  return real.isEmpty || real.contains { $0.hasPrefix(s.name) || s.name.hasPrefix($0) }
 }
 func loopback(_ a: String) -> Bool { a.hasPrefix("127.") || a == "::1" || a.hasPrefix("fe80::1%lo0") }
 let remotePorts = ["22": "Remote Login (SSH)", "5900": "Screen Sharing", "3283": "Apple Remote Desktop", "5938": "TeamViewer", "7070": "AnyDesk", "445": "File Sharing", "548": "File Sharing", "9100": "a monitoring service"]
 let shareService = ["22": "com.openssh.sshd", "5900": "com.apple.screensharing", "445": "com.apple.smbd"]
 func device(_ ip: String) -> (String, String) {
+  if match(ip, "^[0-9.]+$|:") == nil { return ("Computer named \(clean(ip, 60))", "The name is given by that computer and is not proof") }
   let name = lines(run("/usr/bin/dscacheutil", ["-q", "host", "-a", "ip_address", ip], timeout: 4)?.text ?? "").first { $0.hasPrefix("name: ") }.map { String($0.dropFirst(6)) }
   let near = match(ip, "^(10\\.|192\\.168\\.|172\\.(1[6-9]|2[0-9]|3[01])\\.|169\\.254\\.|fe80:|f[cd])") != nil
   return (name.map { "\(clean($0, 60)) (\(ip))" } ?? "Computer at \(ip)", near ? "On the same network as you" + (name == nil ? ". Device name: unknown" : "") : "From the internet, outside your network")
@@ -58,7 +71,9 @@ func device(_ ip: String) -> (String, String) {
 func checkNetwork() {
   guard let s = sockets() else { _ = changes("ports", nil); _ = changes("inbound", nil); return }
   var ports: Items = [:], progs: [String: (Prog, Set<String>)] = [:], cache: [Int32: Prog] = [:]
-  func who(_ x: Sock) -> Prog { if let p = cache[x.pid] { return p }; let p = prog(x.pid, x.name); cache[x.pid] = p; return p }
+  func who(_ x: Sock) -> Prog { if let p = cache[x.pid] { return p }; 
+    if !sameProcess(x) { return Prog(pid: 0, path: "", name: clean(x.name, 60), task: "", folder: "Its name does not match its process", user: "unknown", parent: "", maker: Maker(name: "unknown maker", apple: false, signed: false, team: "", ident: "")) }
+    let p = prog(x.pid, x.name); cache[x.pid] = p; return p }
   let open = s.filter { $0.state == "LISTEN" && !loopback($0.local) }
   for x in open {
     let p = who(x); if p.path.isEmpty && kill(x.pid, 0) != 0 && errno == ESRCH { continue }
@@ -74,8 +89,8 @@ func checkNetwork() {
       what("Opened port \(list)", "Other devices on your network can try to connect to it"),
       why(isGeneric(p.path) ? "A development server or script was started" : p.maker.signed ? "The app offers sharing, calling or a local service" : "Unknown reason", "Best guess, not proof"),
       Row(icon: "person.2", label: "Connected", value: users.isEmpty ? "Nobody is connected to it now" : users.sorted().joined(separator: ", "), sub: "")],
-      todo: p.maker.signed || isGeneric(p.path) ? "If you just started this, choose Trust. If not, choose Block." : "The maker is unknown. Choose Block unless you are sure what this is.",
-      key: "port:" + k, trust: "Trust", action: stopAction(p)))
+      todo: p.maker.signed || isGeneric(p.path) ? "If you just started this, choose \(p.trustable ? "Trust" : "Close"). If not, choose Block." : "The maker is unknown. Choose Block unless you are sure what this is.",
+      key: "port:" + k, trust: p.trustable ? "Trust" : "", action: stopAction(p)))
   }
   var inb: Items = [:], byKey: [String: Sock] = [:]
   for x in live { let k = "\(x.remote)|\(remotePorts[x.lport] ?? who(x).key)"; inb[k] = "on"; byKey[k] = x }
@@ -98,8 +113,10 @@ func checkNetwork() {
 func checkLogins() {
   guard let o = run("/usr/bin/last", ["-200"]) else { _ = changes("logins", nil); return }
   var c: Items = [:]
-  for l in lines(o.text) where match(l, "^\\S+\\s+\\S+\\s+([0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+|[0-9a-f]*:[0-9a-f:]+)\\s") != nil {
-    let f = l.split(separator: " ").map(String.init); if f.count > 6 { c[f[0...6].joined(separator: " ")] = "login" }
+  for l in lines(o.text) {
+    // A local login has the weekday where a remote one has the other computer's address or name.
+    let f = l.split(separator: " ").map(String.init)
+    if f.count > 6, f[1] != "time", match(f[2], "^(Mon|Tue|Wed|Thu|Fri|Sat|Sun)$") == nil, match(f[3], "^(Mon|Tue|Wed|Thu|Fri|Sat|Sun)$") != nil { c[f[0...6].joined(separator: " ")] = "login" }
   }
   // Older logins dropping out of the list is normal, so keep what was already known.
   let merged = old["logins"].map { $0.merging(c) { a, _ in a } } ?? c
@@ -129,30 +146,40 @@ func checkProcesses() {
     let p = prog(pid[k]!, k)
     raise(Alert(level: "red", icon: "display.trianglebadge.exclamationmark", title: "Remote access or monitoring software is running", rows: [p.whoRow, p.startedRow,
       what("\(k) started", "Software like this can let others see, control or track this Mac"), why("You or your IT team started it", "Best guess, not proof")],
-      todo: "If you did not start this, choose Block.", key: "tool:" + p.key, trust: "I started it", action: stopAction(p)))
+      todo: "If you did not start this, choose Block.", key: "tool:" + p.key, trust: p.trustable ? "I started it" : "", action: stopAction(p)))
   }
   for k in changes("risky", risky) {
     let p = prog(pid[k]!, k); if p.maker.signed { log("INFO", "Signed program running from \(k)"); continue }
     raise(Alert(level: "amber", icon: "questionmark.app.fill", title: "An unverified program is running", rows: [p.whoRow, p.startedRow,
       what("Running from a download or temporary folder", "Harmful software often runs from here"), why("You opened a downloaded file", "Best guess, not proof")],
-      todo: "If you did not open this yourself, choose Block.", key: "risky:" + p.key, trust: "Trust", action: stopAction(p)))
+      todo: "If you did not open this yourself, choose Block.", key: "risky:" + p.key, trust: p.trustable ? "Trust" : "", action: stopAction(p)))
   }
 }
 // ---- 4: programs set to start by themselves, and new apps ----
+func appID(_ k: String, _ m: Maker) -> String {
+  if m.signed { return m.team + "|" + m.ident }
+  return Bundle(path: k)?.executablePath.map(fileHash) ?? "unreadable"
+}
 func checkStartup() {
   var c: Items = [:]
   for d in ["/Library/LaunchDaemons", "/Library/LaunchAgents", home + "/Library/LaunchAgents"] { for f in list(d) { c[d + "/" + f] = fileHash(d + "/" + f) } }
+  // What each item really runs, kept apart so an edit is only ignored when that has not changed.
+  var runs: Items = [:]
+  for k in c.keys { let x = NSDictionary(contentsOfFile: k), a = x?["ProgramArguments"] as? [String] ?? [], e = (x?["Program"] as? String) ?? a.first ?? "", m = maker(e)
+    let env = (x?["EnvironmentVariables"] as? [String: Any] ?? [:]).map { "\($0.key)=\($0.value)" }.sorted()
+    runs[k] = sha(Data(([e, m.team, m.ident, "\(m.signed)"] + a + ["env"] + env).joined(separator: "\0").utf8)) }
+  let ranBefore = old["startupruns"] ?? [:]; now["startupruns"] = runs
   for k in changes("startup", c) {
     let x = NSDictionary(contentsOfFile: k), args = x?["ProgramArguments"] as? [String] ?? [], exe = (x?["Program"] as? String) ?? args.first ?? ""
     let m = maker(exe), edited = old["startup"]?[k] != nil, script = isGeneric(exe) ? args.dropFirst().first { !$0.hasPrefix("-") } ?? "" : ""
-    if edited && m.signed && !isGeneric(exe) { log("INFO", "Startup item updated by \(m.name): \(k)"); continue }
+    if edited && m.signed && !isGeneric(exe) && ranBefore[k] == runs[k] { log("INFO", "Startup item updated by \(m.name): \(k)"); continue }
     raise(Alert(level: "amber", icon: "power", title: edited ? "An automatic program was changed" : "A program was set to start by itself", rows: [
       Row(icon: "app.badge", label: "Who", value: !script.isEmpty ? "\((script as NSString).lastPathComponent), run by \(appName(exe))" : "\(exe.isEmpty ? (k as NSString).lastPathComponent : appName(exe)), " + (m.signed ? "made by \(m.name)" : "unknown maker"), sub: script.isEmpty ? m.note : "A script, so its maker cannot be confirmed. \(script)"),
       what(edited ? "Its startup file was changed" : "It will now run in the background automatically", k),
       Row(icon: "person", label: "Runs as", value: k.hasPrefix("/Library/LaunchDaemons") ? "The system, with full control" : "Your account", sub: ""),
       why(m.signed && !isGeneric(exe) ? "An app was installed or updated" : "An install script or developer tool added it", "Best guess, not proof")],
       todo: "If you did not just install this, choose Block.", key: "startup:\(k)|\(c[k]!)", trust: "Trust",
-      action: Action(kind: "startup", button: "Block", warning: "This stops the program and removes it from automatic start. The file is kept and can be put back.", path: k, extra: (k as NSString).lastPathComponent.replacingOccurrences(of: ".plist", with: ""))))
+      action: Action(kind: "startup", button: "Block", warning: "This stops the program and removes it from automatic start. The file is kept and can be put back.", path: k, extra: (k as NSString).lastPathComponent.replacingOccurrences(of: ".plist", with: ""), hash: c[k]!)))
   }
   var apps: Items = [:]
   for d in ["/Applications", home + "/Applications"] { for f in list(d) where f.hasSuffix(".app") { apps[d + "/" + f] = "app" } }
@@ -162,7 +189,7 @@ func checkStartup() {
     raise(Alert(level: "amber", icon: "square.and.arrow.down.fill", title: "A new app is not approved by Apple", rows: [
       Row(icon: "app.badge", label: "Who", value: "\(appName(k)), " + (m.signed ? "made by \(m.name)" : "unknown maker"), sub: m.note),
       what("Added to Applications", "It did not pass the macOS safety check"), why("You or an installer added it", "Best guess, not proof")],
-      todo: "If you do not know this app, choose Block.", key: "app:" + k, trust: "Trust",
+      todo: "If you do not know this app, choose Block.", key: "app:\(k)|\(appID(k, m))", trust: "Trust",
       action: Action(kind: "app", button: "Block", warning: "This closes the app and moves it out of Applications. It is kept and can be put back.", path: k)))
   }
 }
@@ -212,7 +239,7 @@ func checkProtection() {
   for k in sh.keys.sorted() where old["sharing"]?[k] == nil { let n = names[k]!
     raise(Alert(level: "red", icon: "rectangle.connected.to.line.below", title: "\(n) was turned on", rows: [Row(icon: "person", label: "Who", value: "Not recorded by macOS", sub: "Usually someone using your password"),
       what("\(n) is now on", "Other computers can try to log in to this Mac"), why("Someone turned it on in Settings", "Best guess, not proof")],
-      todo: "If you did not turn this on, turn it off now.", key: "sharing:" + k, trust: "I turned it on", action: Action(kind: "sharing", button: "Turn off", warning: "This turns off \(n) and disconnects anyone using it. It needs your password.", path: k))) }
+      todo: "If you turned this on, choose Close. If not, turn it off now.", key: "sharing:" + k, trust: "", action: Action(kind: "sharing", button: "Turn off", warning: "This turns off \(n) and disconnects anyone using it. It needs your password.", path: k))) }
   now["sharing"] = sh
 }
 // ---- 7: sensitive settings files, scheduled jobs, proxy ----

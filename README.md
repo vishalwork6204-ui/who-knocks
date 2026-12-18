@@ -31,7 +31,7 @@ To remove it, run `./uninstall.sh`. Add `--purge` to delete its history too.
 
 ## Blocking
 
-Nothing is blocked without your click, and closing a program asks you to confirm first. Files it removes are moved to `~/Library/Application Support/whoknocks/quarantine`, not deleted. Firewall and sharing changes ask for your Mac password through the standard macOS prompt.
+Nothing is blocked without your click. Each block asks you to confirm and shows the exact target. Files it removes are kept in `~/Library/Application Support/whoknocks/quarantine`, or in `/private/var/whoknocks-quarantine` when they need administrator rights. Firewall and sharing changes ask for your Mac password through the standard macOS prompt.
 
 ## Limits
 
@@ -40,6 +40,7 @@ Nothing is blocked without your click, and closing a program asks you to confirm
 - It shows the other computer and account, not the person behind them.
 - "Likely why" is a best guess.
 - Software already running as your user could tamper with it.
+- Trusting a script covers that exact script and its arguments, not other files it loads.
 - macOS normally refuses background access to browser folders, so extensions are usually not watched. The log says so when this happens.
 
 ## Files

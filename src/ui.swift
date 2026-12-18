@@ -37,7 +37,7 @@ final class Model: ObservableObject, @unchecked Sendable {
   }
   func act() {
     guard let a = items.first?.alert, let x = a.action else { return }
-    if !x.warning.isEmpty && !confirming { confirming = true; resized(); return }
+    if needsConfirm(x) && !confirming { confirming = true; resized(); return }
     busy = true; resized()
     DispatchQueue.global().async {
       let r = perform(x); log(r.0 ? "DONE" : "FAILED", "\(x.button): \(a.title) | \(r.1)")
@@ -62,7 +62,7 @@ struct Card: View {
     let tint = a.level == "red" ? red : amber, grey = Color(white: 0.28)
     let boxTint = m.result.map { $0.0 ? green : red } ?? tint
     let head = m.result.map { $0.0 ? "Done" : "Not finished" } ?? (m.busy ? "Working" : m.confirming ? "Are you sure?" : "What to do")
-    let text = m.result?.1 ?? (m.busy ? "Please wait. Your Mac may ask for your password." : m.confirming ? a.action!.warning : a.todo)
+    let text = m.result?.1 ?? (m.busy ? "Please wait. Your Mac may ask for your password." : m.confirming ? confirmText(a.action!) : a.todo)
     return VStack(alignment: .leading, spacing: 0) {
       HStack(spacing: 14) {
         Image(systemName: a.icon).font(.system(size: 25, weight: .semibold)).foregroundColor(.white).frame(width: 52, height: 52).background(tint).clipShape(RoundedRectangle(cornerRadius: 13))
@@ -131,7 +131,7 @@ final class Panel: NSPanel { override var canBecomeKey: Bool { true } }
 @MainActor func renderAll(_ out: String, _ mode: String) {
   let m = Model(); m.refresh(); let all = m.items; var i = 0
   for it in all {
-    m.items = [it]; m.confirming = mode == "confirm" && it.alert.action?.warning.isEmpty == false
+    m.items = [it]; m.confirming = mode == "confirm" && it.alert.action.map(needsConfirm) == true
     let r = ImageRenderer(content: Card(m: m).padding(20).background(Color(white: 0.45))); r.scale = 1.5
     if let c = r.cgImage { try? NSBitmapImageRep(cgImage: c).representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "\(out)/card\(i).png")) }
     i += 1
