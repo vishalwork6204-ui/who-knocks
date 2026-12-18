@@ -24,9 +24,10 @@ func raise(_ a: Alert) {
   save(queueDir + "/" + file, a)
 }
 func fileHash(_ p: String) -> String {
-  if let h = hashFile(p, 8 << 20) { return h }
-  guard let a = try? fm.attributesOfItem(atPath: p) else { return "missing" }
-  return "\(a[.size] ?? "")|\(a[.modificationDate] ?? "")"
+  if let h = hashFile(p, 64 << 20) { return h }
+  // Not readable as a normal file. The change time and file number cannot simply be set back like the edit time can.
+  var s = stat(); guard stat(p, &s) == 0 else { return realKind(p) == nil ? "missing" : "broken link" }
+  return "meta|\(s.st_mode)|\(s.st_size)|\(s.st_mtimespec.tv_sec).\(s.st_mtimespec.tv_nsec)|\(s.st_ctimespec.tv_sec).\(s.st_ctimespec.tv_nsec)|\(s.st_dev)|\(s.st_ino)"
 }
 func list(_ d: String) -> [String] { ((try? fm.contentsOfDirectory(atPath: d)) ?? []).filter { $0 != ".DS_Store" }.sorted() }
 func why(_ t: String, _ s: String = "") -> Row { Row(icon: "questionmark.circle", label: "Likely why", value: t, sub: s) }
@@ -48,12 +49,13 @@ func sockets() -> [Sock]? {
   for l in lines(text) { if match(l, "^(tcp|Active |Proto )") == nil && !joined.isEmpty { joined[joined.count - 1] += " " + l } else { joined.append(l) } }
   let found: [Sock] = joined.compactMap { l in
     guard let m = match(l, "^tcp\\S*\\s+\\d+\\s+\\d+\\s+(\\S+)\\.(\\d+|\\*)\\s+(\\S+)\\.(\\d+|\\*)\\s+(LISTEN|ESTABLISHED)\\s+\\d+\\s+\\d+\\s+\\d+\\s+\\d+\\s+(.*):(\\d+)\\s+[0-9a-f]{5}\\s+[0-9a-f]{8}\\s+[0-9a-f]{16}\\s+[0-9a-f]{8}\\s+[0-9a-f]{8}\\s+\\d+\\s+\\d+\\s+[0-9a-f]+\\s*$") else {
-      if match(l, "^tcp.*\\s(LISTEN|ESTABLISHED)\\s") != nil { let f = l.split(separator: " "); unread[clean(f.count > 3 ? String(f[3]) : "unknown address", 60)] = clean(l, 150) }
+      if match(l, "^tcp.*\\s(LISTEN|ESTABLISHED)\\s") != nil { let f = l.split(separator: " "); unread[clean(f.count > 5 ? "\(f[3]) to \(f[4]), \(f[5])" : "unknown address", 140)] = clean(l, 150) }
       return nil
     }
     return Sock(local: m[1], lport: m[2], remote: m[3], state: m[5], name: m[6], pid: Int32(m[7]) ?? 0)
   }
   // Everything readable is still checked. A row that cannot be read may be hiding something, so it gets its own warning.
+  if old["unread"] == nil { old["unread"] = [:] }      // reported even on the very first scan
   for k in changes("unread", unread.mapValues { _ in "row" }) {
     raise(Alert(level: "red", icon: "eye.slash.fill", title: "A program may be hiding its network activity", rows: [Row(icon: "app.badge", label: "Who", value: "Could not be identified", sub: unread[k]!),
       what("Using \(k)", "Its entry in the network list is unreadable"), why("A program with an unusual or disguised name", "Best guess, not proof")],
@@ -77,7 +79,7 @@ func device(_ ip: String) -> (String, String) {
   return (name.map { "\(clean($0, 60)) (\(ip))" } ?? "Computer at \(ip)", near ? "On the same network as you" + (name == nil ? ". Device name: unknown" : "") : "From the internet, outside your network")
 }
 func checkNetwork() {
-  guard let s = sockets() else { _ = changes("ports", nil); _ = changes("inbound", nil); return }
+  guard let s = sockets() else { _ = changes("ports", nil); _ = changes("inbound", nil); _ = changes("unread", nil); return }
   var ports: Items = [:], progs: [String: (Prog, Set<String>)] = [:], cache: [Int32: Prog] = [:]
   func who(_ x: Sock) -> Prog { if let p = cache[x.pid] { return p }; 
     if !sameProcess(x) { return Prog(pid: 0, path: "", name: clean(x.name, 60), task: "", folder: "Its name does not match its process", user: "unknown", parent: "", maker: Maker(name: "unknown maker", apple: false, signed: false, team: "", ident: "")) }
@@ -193,6 +195,13 @@ func checkStartup() {
     runs[k] = sha(Data(([e, m.team, m.ident, "\(m.signed)"] + a + ["env"] + env).joined(separator: "\0").utf8)) }
   let ranBefore = old["startupruns"] ?? [:]; now["startupruns"] = runs
   for k in changes("startup", c) {
+    if plist(k) == nil && c[k] != "missing" {
+      raise(Alert(level: "red", icon: "power", title: "A startup file cannot be checked", rows: [Row(icon: "app.badge", label: "Who", value: (k as NSString).lastPathComponent, sub: "What it runs could not be read"),
+        what("Added or changed in a startup folder", k), why("A damaged file, or one made to be hard to read", "Best guess, not proof")],
+        todo: "If you do not know this file, choose Block.", key: "startup:\(k)|\(c[k]!)", trust: "",
+        action: Action(kind: "startup", button: "Block", warning: "This removes the file from automatic start. It is kept and can be put back.", path: k, hash: c[k]!)))
+      continue
+    }
     let x = plist(k), args = x?["ProgramArguments"] as? [String] ?? [], exe = (x?["Program"] as? String) ?? args.first ?? ""
     let m = maker(exe), edited = old["startup"]?[k] != nil, script = isGeneric(exe) ? args.dropFirst().first { !$0.hasPrefix("-") } ?? "" : ""
     if edited && m.signed && !isGeneric(exe) && ranBefore[k] == runs[k] { log("INFO", "Startup item updated by \(m.name): \(k)"); continue }

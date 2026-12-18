@@ -134,10 +134,11 @@ func arguments(_ pid: Int32) -> [String]? {
   while out.count < argc && i < size { let s = i; while i < size && b[i] != 0 { i += 1 }; out.append(String(decoding: b[s..<i], as: UTF8.self)); i += 1 }
   return out.count == argc ? out : nil
 }
-// Works out which code an interpreter is running. id is nil when that cannot be pinned down, and then it cannot be trusted.
-func script(_ path: String, _ argv: [String], _ folder: String) -> (task: String, id: String?) {
+// Works out which code an interpreter is running. id always changes when the command changes, so it is noticed.
+// sure says whether the exact code is known. Only then can it be trusted.
+func script(_ path: String, _ argv: [String], _ folder: String) -> (task: String, id: String, sure: Bool) {
   let tool = (path as NSString).lastPathComponent, whole = sha(Data(argv.joined(separator: "\0").utf8))
-  if match(tool, "^(nc|ncat|socat|ssh|sshd.*|httpd|launchd|smbd|screensharingd|ARDAgent)$") != nil { return ("", whole) }
+  if match(tool, "^(nc|ncat|socat|ssh|sshd.*|httpd|launchd|smbd|screensharingd|ARDAgent)$") != nil { return ("", whole, true) }
   // Only plain options are understood. With any other option, other code may be loaded, so the program cannot be trusted.
   let python = tool.lowercased().hasPrefix("python"), shell = match(tool, "^(sh|bash|zsh|dash|ksh)$") != nil
   let plain: Set<String> = python ? ["-u", "-B", "-s", "-E", "-I", "-O", "-OO"] : shell ? ["-e", "-u", "-x"] : []
@@ -145,23 +146,23 @@ func script(_ path: String, _ argv: [String], _ folder: String) -> (task: String
   var i = 1, known = true
   while i < argv.count {
     let a = argv[i]
-    if python && match(a, "^-[A-Za-z]*m$") != nil { return (i + 1 < argv.count ? "module " + argv[i + 1] : "", nil) }
-    if (python || shell) && match(a, "^-[A-Za-z]*c$") != nil { return ("inline code", nil) }
-    if !python && !shell && ["-e", "-E", "--eval", "--print"].contains(a) { return ("inline code", nil) }
+    if python && match(a, "^-[A-Za-z]*m$") != nil { return (i + 1 < argv.count ? "module " + argv[i + 1] : "", whole, false) }
+    if (python || shell) && match(a, "^-[A-Za-z]*c$") != nil { return ("inline code", whole, false) }
+    if !python && !shell && ["-e", "-E", "--eval", "--print"].contains(a) { return ("inline code", whole, false) }
     if !a.hasPrefix("-") && !a.hasPrefix("+") { break }
     if takesValue.contains(a) { i += 2; continue }
     if python && a == "-X" { known = false; i += 2; continue }
     if !plain.contains(a) { known = false }
     i += 1
   }
-  guard i < argv.count else { return ("", nil) }
+  guard i < argv.count else { return ("", whole, false) }
   let file = argv[i].hasPrefix("/") ? argv[i] : folder + "/" + argv[i]
-  guard known, let h = hashFile(file, 8 << 20) else { return (argv[i], nil) }
-  return (argv[i], whole + "|" + h)
+  let h = hashFile(file, 64 << 20)
+  return (argv[i], whole + "|" + (h ?? "unreadable"), known && h != nil)
 }
 
-struct Prog { var pid: Int32; var path, name, task, folder, user, parent: String; var maker: Maker; var codeID: String? = nil
-  var trustable: Bool { !path.isEmpty && (!isGeneric(path) || codeID != nil) }
+struct Prog { var pid: Int32; var path, name, task, folder, user, parent: String; var maker: Maker; var codeID: String? = nil; var sure = false
+  var trustable: Bool { !path.isEmpty && (!isGeneric(path) || sure) }
   var key: String {
     if path.isEmpty { return "unknown:\(name)|\(folder)" }     // never let unidentified programs share one identity
     if isGeneric(path) { return "cmd:\(path)|\(codeID ?? "unidentified " + task)|\(folder)" }
@@ -174,11 +175,11 @@ struct Prog { var pid: Int32; var path, name, task, folder, user, parent: String
 }
 func prog(_ pid: Int32, _ fallback: String) -> Prog {
   let path = exePath(pid)
-  var task = "", folder = "", parent = "", code: String?
+  var task = "", folder = "", parent = "", code: String?, sure = false
   if !path.isEmpty && isGeneric(path) {
     // Only the script or module name is shown. Other arguments can hold passwords.
     if let o = run("/usr/sbin/lsof", ["-a", "-p", "\(pid)", "-d", "cwd", "-Fn"]) { folder = lines(o.text).first { $0.hasPrefix("n/") }.map { String($0.dropFirst()) } ?? "" }
-    if let a = arguments(pid) { (task, code) = script(path, a, folder); task = clean(task, 80) }
+    if let a = arguments(pid) { let r = script(path, a, folder); (task, code, sure) = (r.task, r.id, r.sure); task = clean(task, 80) }
   }
   var up = Int32(ps(pid, "ppid")) ?? 0, hops = 0
   while up > 1 && hops < 12 {
@@ -188,5 +189,5 @@ func prog(_ pid: Int32, _ fallback: String) -> Prog {
   let name = path.isEmpty ? clean(fallback, 60) : appName(path)
   if parent == name { parent = "" }
   return Prog(pid: pid, path: path, name: name, task: task, folder: folder, user: ps(pid, "user"), parent: parent,
-              maker: path.isEmpty ? Maker(name: "unknown maker", apple: false, signed: false, team: "", ident: "") : maker(path), codeID: code)
+              maker: path.isEmpty ? Maker(name: "unknown maker", apple: false, signed: false, team: "", ident: "") : maker(path), codeID: code, sure: sure)
 }
