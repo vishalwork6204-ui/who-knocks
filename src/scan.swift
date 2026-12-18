@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 typealias Items = [String: String]        // thing -> fingerprint
 var old: [String: Items] = [:], now: [String: Items] = [:], first = false
@@ -23,7 +24,7 @@ func raise(_ a: Alert) {
   save(queueDir + "/" + file, a)
 }
 func fileHash(_ p: String) -> String {
-  if let d = fm.contents(atPath: p) { return sha(d) }
+  if let h = hashFile(p, 8 << 20) { return h }
   guard let a = try? fm.attributesOfItem(atPath: p) else { return "missing" }
   return "\(a[.size] ?? "")|\(a[.modificationDate] ?? "")"
 }
@@ -42,16 +43,23 @@ func sockets() -> [Sock]? {
   // whoknocks.sh passes the list in. macOS gives this program an empty list if it asks for it directly.
   let text = String(decoding: FileHandle.standardInput.readDataToEndOfFile(), as: UTF8.self)
   guard text.contains("Local Address") else { return nil }
-  var unread = 0
-  let found: [Sock] = lines(text).compactMap { l in
+  // A program name can contain a line break, so pieces are joined back onto their row first.
+  var joined: [String] = [], unread: Items = [:]
+  for l in lines(text) { if match(l, "^(tcp|Active |Proto )") == nil && !joined.isEmpty { joined[joined.count - 1] += " " + l } else { joined.append(l) } }
+  let found: [Sock] = joined.compactMap { l in
     guard let m = match(l, "^tcp\\S*\\s+\\d+\\s+\\d+\\s+(\\S+)\\.(\\d+|\\*)\\s+(\\S+)\\.(\\d+|\\*)\\s+(LISTEN|ESTABLISHED)\\s+\\d+\\s+\\d+\\s+\\d+\\s+\\d+\\s+(.*):(\\d+)\\s+[0-9a-f]{5}\\s+[0-9a-f]{8}\\s+[0-9a-f]{16}\\s+[0-9a-f]{8}\\s+[0-9a-f]{8}\\s+\\d+\\s+\\d+\\s+[0-9a-f]+\\s*$") else {
-      if match(l, "^tcp.*\\s(LISTEN|ESTABLISHED)\\s") != nil { unread += 1 }
+      if match(l, "^tcp.*\\s(LISTEN|ESTABLISHED)\\s") != nil { let f = l.split(separator: " "); unread[clean(f.count > 3 ? String(f[3]) : "unknown address", 60)] = clean(l, 150) }
       return nil
     }
     return Sock(local: m[1], lport: m[2], remote: m[3], state: m[5], name: m[6], pid: Int32(m[7]) ?? 0)
   }
-  // A line that cannot be read could be hiding something, so the whole check counts as failed.
-  return unread == 0 ? found : nil
+  // Everything readable is still checked. A row that cannot be read may be hiding something, so it gets its own warning.
+  for k in changes("unread", unread.mapValues { _ in "row" }) {
+    raise(Alert(level: "red", icon: "eye.slash.fill", title: "A program may be hiding its network activity", rows: [Row(icon: "app.badge", label: "Who", value: "Could not be identified", sub: unread[k]!),
+      what("Using \(k)", "Its entry in the network list is unreadable"), why("A program with an unusual or disguised name", "Best guess, not proof")],
+      todo: "Open Activity Monitor and look for a program you do not know. Restart the Mac if unsure.", key: "unread:" + k, trust: "", action: nil))
+  }
+  return found
 }
 // A program chooses its own name, so check the name in the list belongs to that process number.
 func sameProcess(_ s: Sock) -> Bool {
@@ -107,7 +115,7 @@ func checkNetwork() {
       Row(icon: "key", label: "Account", value: users.isEmpty ? "Not shown by macOS" : Set(users).joined(separator: ", "), sub: ""),
       why(service == nil ? "Someone opened your test server or shared service" : "Remote access is turned on", service == nil ? "Best guess, not proof" : "Normal only if you asked someone for remote help")],
       todo: service == nil ? "If you did not expect this device, choose Block." : "If you do not know who this is, disconnect now, then change your Mac password.",
-      key: "in:" + k, trust: "I know them", action: act))
+      key: "in:" + k, trust: service != nil || p.trustable ? "I know them" : "", action: act))
   }
 }
 func checkLogins() {
@@ -156,21 +164,36 @@ func checkProcesses() {
   }
 }
 // ---- 4: programs set to start by themselves, and new apps ----
-func appID(_ k: String, _ m: Maker) -> String {
+func appID(_ k: String, _ m: Maker) -> String? {
   if m.signed { return m.team + "|" + m.ident }
-  return Bundle(path: k)?.executablePath.map(fileHash) ?? "unreadable"
+  // Unsigned apps are identified by everything inside them, not just the main program.
+  guard realKind(k) == S_IFDIR, let e = fm.enumerator(atPath: k) else { return nil }
+  var h = SHA256(), n = 0, size = 0
+  for case let f as String in e {
+    let p = k + "/" + f; n += 1; var part = f + "\0"
+    switch realKind(p) {
+    case S_IFDIR: part += "dir"
+    case S_IFLNK: part += "link:" + ((try? fm.destinationOfSymbolicLink(atPath: p)) ?? "?")
+    case S_IFREG: size += (try? fm.attributesOfItem(atPath: p))?[.size] as? Int ?? 0
+      guard size <= 1 << 30, let x = hashFile(p, 1 << 30) else { return nil }; part += x
+    default: return nil
+    }
+    if n > 50_000 { return nil }
+    h.update(data: Data((part + "\n").utf8))
+  }
+  return h.finalize().map { String(format: "%02x", $0) }.joined()
 }
 func checkStartup() {
   var c: Items = [:]
   for d in ["/Library/LaunchDaemons", "/Library/LaunchAgents", home + "/Library/LaunchAgents"] { for f in list(d) { c[d + "/" + f] = fileHash(d + "/" + f) } }
   // What each item really runs, kept apart so an edit is only ignored when that has not changed.
   var runs: Items = [:]
-  for k in c.keys { let x = NSDictionary(contentsOfFile: k), a = x?["ProgramArguments"] as? [String] ?? [], e = (x?["Program"] as? String) ?? a.first ?? "", m = maker(e)
+  for k in c.keys { let x = plist(k), a = x?["ProgramArguments"] as? [String] ?? [], e = (x?["Program"] as? String) ?? a.first ?? "", m = maker(e)
     let env = (x?["EnvironmentVariables"] as? [String: Any] ?? [:]).map { "\($0.key)=\($0.value)" }.sorted()
     runs[k] = sha(Data(([e, m.team, m.ident, "\(m.signed)"] + a + ["env"] + env).joined(separator: "\0").utf8)) }
   let ranBefore = old["startupruns"] ?? [:]; now["startupruns"] = runs
   for k in changes("startup", c) {
-    let x = NSDictionary(contentsOfFile: k), args = x?["ProgramArguments"] as? [String] ?? [], exe = (x?["Program"] as? String) ?? args.first ?? ""
+    let x = plist(k), args = x?["ProgramArguments"] as? [String] ?? [], exe = (x?["Program"] as? String) ?? args.first ?? ""
     let m = maker(exe), edited = old["startup"]?[k] != nil, script = isGeneric(exe) ? args.dropFirst().first { !$0.hasPrefix("-") } ?? "" : ""
     if edited && m.signed && !isGeneric(exe) && ranBefore[k] == runs[k] { log("INFO", "Startup item updated by \(m.name): \(k)"); continue }
     raise(Alert(level: "amber", icon: "power", title: edited ? "An automatic program was changed" : "A program was set to start by itself", rows: [
@@ -186,10 +209,11 @@ func checkStartup() {
   for k in changes("apps", apps) {
     let ok = run("/usr/sbin/spctl", ["-a", "-t", "exec", k], timeout: 60)?.code == 0, m = maker(k)
     if ok { log("INFO", "New app \(k), made by \(m.name), approved by macOS"); continue }
+    let id = appID(k, m)
     raise(Alert(level: "amber", icon: "square.and.arrow.down.fill", title: "A new app is not approved by Apple", rows: [
       Row(icon: "app.badge", label: "Who", value: "\(appName(k)), " + (m.signed ? "made by \(m.name)" : "unknown maker"), sub: m.note),
       what("Added to Applications", "It did not pass the macOS safety check"), why("You or an installer added it", "Best guess, not proof")],
-      todo: "If you do not know this app, choose Block.", key: "app:\(k)|\(appID(k, m))", trust: "Trust",
+      todo: "If you do not know this app, choose Block.", key: "app:\(k)|\(id ?? "unidentified")", trust: id == nil ? "" : "Trust",
       action: Action(kind: "app", button: "Block", warning: "This closes the app and moves it out of Applications. It is kept and can be put back.", path: k)))
   }
 }
@@ -276,7 +300,7 @@ func checkBrowsers() {
   }
   for p in list(sup + "Firefox/Profiles") {
     let f = sup + "Firefox/Profiles/\(p)/extensions.json"
-    guard let d = fm.contents(atPath: f), let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any], let a = j["addons"] as? [[String: Any]] else { continue }
+    guard let d = contents(f, 64 << 20), let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any], let a = j["addons"] as? [[String: Any]] else { continue }
     for x in a where x["location"] as? String == "app-profile" { let id = x["id"] as? String ?? "?", k = "Firefox|\(p)|\(id)"; c[k] = "ext"
       let o = (x["userPermissions"] as? [String: Any])?["origins"] as? [String] ?? []
       info[k] = ("Firefox", (x["defaultLocale"] as? [String: Any])?["name"] as? String ?? id, o.contains { $0 == "<all_urls>" || $0.hasPrefix("*://*/") }, f) }
@@ -289,9 +313,9 @@ func checkBrowsers() {
   }
   for k in changes("extensions", c) {
     var (b, n, all, path) = info[k]!
-    if b != "Firefox", let v = list(path).last, let d = fm.contents(atPath: "\(path)/\(v)/manifest.json"), let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
+    if b != "Firefox", let v = list(path).last, let d = contents("\(path)/\(v)/manifest.json"), let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
       n = j["name"] as? String ?? n
-      if let m = match(n, "^__MSG_(.+)__$"), let l = j["default_locale"] as? String, let d2 = fm.contents(atPath: "\(path)/\(v)/_locales/\(l)/messages.json"), let j2 = try? JSONSerialization.jsonObject(with: d2) as? [String: [String: Any]] { n = j2.first { $0.key.lowercased() == m[1].lowercased() }?.value["message"] as? String ?? n }
+      if let m = match(n, "^__MSG_(.+)__$"), let l = j["default_locale"] as? String, let d2 = contents("\(path)/\(v)/_locales/\(l)/messages.json"), let j2 = try? JSONSerialization.jsonObject(with: d2) as? [String: [String: Any]] { n = j2.first { $0.key.lowercased() == m[1].lowercased() }?.value["message"] as? String ?? n }
       let hosts = (j["host_permissions"] as? [String] ?? []) + (j["permissions"] as? [Any] ?? []).compactMap { $0 as? String } + (j["content_scripts"] as? [[String: Any]] ?? []).flatMap { $0["matches"] as? [String] ?? [] }
       all = hosts.contains { $0 == "<all_urls>" || match($0, "^(\\*|https?)://\\*/") != nil }
     }

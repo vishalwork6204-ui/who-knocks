@@ -29,8 +29,11 @@ func quarantine(_ path: String) -> Bool {
   let name = f.string(from: Date()) + "-" + (path as NSString).lastPathComponent
   var dest = quarantineDir + "/" + name
   if realKind(base) != S_IFDIR || realKind(quarantineDir) != S_IFDIR || (try? fm.moveItem(atPath: path, toPath: dest)) == nil {
+    let parent = (path as NSString).deletingLastPathComponent
+    // Nothing in the home folder needs administrator rights, so they are only used for system folders.
+    guard ["/Library/LaunchDaemons", "/Library/LaunchAgents", "/Applications"].contains(parent) else { return false }
     dest = rootQuarantine + "/" + name
-    _ = admin(["/bin/sh", "-c", "[ ! -L \"$0\" ] && [ ! -L \"$1\" ] && /bin/mkdir -p \"$0\" && /bin/mv -n \"$1\" \"$0/$2\"", rootQuarantine, path, name])
+    _ = admin(["/bin/sh", "-c", "cd -P \"$1\" && [ \"$(/bin/pwd -P)\" = \"$1\" ] && [ ! -L \"./$2\" ] && [ ! -L \"$0\" ] && /bin/mkdir -p \"$0\" && /bin/mv -n \"./$2\" \"$0/$3\"", rootQuarantine, parent, (path as NSString).lastPathComponent, name])
   }
   let ok = realKind(path) == nil && realKind(dest) != nil
   if ok { log("BLOCK", "Moved \(path) to \(dest)") }
@@ -55,7 +58,7 @@ func perform(_ a: Action) -> (Bool, String) {
     guard directChild(a.path, of: dirs, ending: ".plist"), realKind(a.path) == S_IFREG else { return (false, "Not blocked: unexpected file location.") }
     guard (a.path as NSString).lastPathComponent != "com.local.whoknocks.plist" else { return (false, "Not blocked: this is Who Knocks itself.") }
     guard fileHash(a.path) == a.hash else { return (false, "Not blocked: the file changed after this warning. A new warning will follow.") }
-    let label = NSDictionary(contentsOfFile: a.path)?["Label"] as? String ?? "", sys = a.path.hasPrefix("/Library/LaunchDaemons/")
+    let label = plist(a.path)?["Label"] as? String ?? "", sys = a.path.hasPrefix("/Library/LaunchDaemons/")
     let target = (sys ? "system/" : "gui/\(getuid())/") + label
     // The file can claim any label, so only stop a loaded job that really came from this file.
     func job() -> String? { label.isEmpty ? nil : run("/bin/launchctl", ["print", target]).flatMap { o in o.code == 0 && lines(o.text).contains { $0.trimmingCharacters(in: .whitespaces) == "path = " + a.path } ? o.text : nil } }

@@ -64,6 +64,23 @@ func run(_ exe: String, _ args: [String], timeout: Double = 15) -> Out? {
 }
 func lines(_ s: String) -> [String] { s.split(separator: "\n").map(String.init) }
 func sha(_ d: Data) -> String { SHA256.hash(data: d).map { String(format: "%02x", $0) }.joined() }
+// Reads ordinary files only. Pipes, devices and oversized files are refused, so a planted one cannot hang the scan.
+func readFile(_ p: String, _ cap: Int, _ each: (Data) -> Void) -> Bool {
+  let fd = open(p, O_RDONLY | O_NONBLOCK | O_CLOEXEC); if fd < 0 { return false }
+  defer { close(fd) }
+  var st = stat(); guard fstat(fd, &st) == 0, st.st_mode & S_IFMT == S_IFREG, st.st_size <= cap else { return false }
+  var b = [UInt8](repeating: 0, count: 1 << 20), total = 0
+  while true {
+    let n = read(fd, &b, b.count); if n == 0 { return true }
+    total += n; if n < 0 || total > cap { return false }
+    each(Data(b[0..<n]))
+  }
+}
+func contents(_ p: String, _ cap: Int = 8 << 20) -> Data? { var d = Data(); return readFile(p, cap) { d.append($0) } ? d : nil }
+func hashFile(_ p: String, _ cap: Int) -> String? {
+  var h = SHA256(); return readFile(p, cap) { h.update(data: $0) } ? h.finalize().map { String(format: "%02x", $0) }.joined() : nil
+}
+func plist(_ p: String) -> [String: Any]? { contents(p).flatMap { try? PropertyListSerialization.propertyList(from: $0, format: nil) as? [String: Any] } }
 func match(_ s: String, _ re: String) -> [String]? {
   guard let r = try? NSRegularExpression(pattern: re, options: [.caseInsensitive]),
         let m = r.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)) else { return nil }
@@ -121,23 +138,26 @@ func arguments(_ pid: Int32) -> [String]? {
 func script(_ path: String, _ argv: [String], _ folder: String) -> (task: String, id: String?) {
   let tool = (path as NSString).lastPathComponent, whole = sha(Data(argv.joined(separator: "\0").utf8))
   if match(tool, "^(nc|ncat|socat|ssh|sshd.*|httpd|launchd|smbd|screensharingd|ARDAgent)$") != nil { return ("", whole) }
+  // Only plain options are understood. With any other option, other code may be loaded, so the program cannot be trusted.
   let python = tool.lowercased().hasPrefix("python"), shell = match(tool, "^(sh|bash|zsh|dash|ksh)$") != nil
-  let takesValue: Set<String> = python ? ["-W", "-X", "-Q", "--check-hash-based-pycs"] : shell ? ["-o", "-O", "+o", "+O", "--rcfile", "--init-file"]
-    : ["-r", "--require", "--import", "--loader", "--experimental-loader", "-I", "-C", "-cp", "-classpath", "--class-path", "-p", "--module-path", "-l", "-d"]
-  var i = 1
+  let plain: Set<String> = python ? ["-u", "-B", "-s", "-E", "-I", "-O", "-OO"] : shell ? ["-e", "-u", "-x"] : []
+  let takesValue: Set<String> = python ? ["-W"] : []
+  var i = 1, known = true
   while i < argv.count {
     let a = argv[i]
     if python && match(a, "^-[A-Za-z]*m$") != nil { return (i + 1 < argv.count ? "module " + argv[i + 1] : "", nil) }
-    if (python || shell) && match(a, "^-[A-Za-z]*c$") != nil { return ("inline code", whole) }
-    if !python && !shell && ["-e", "-E", "--eval", "--print"].contains(a) { return ("inline code", whole) }
-    if a == "--" { i += 1; break }
+    if (python || shell) && match(a, "^-[A-Za-z]*c$") != nil { return ("inline code", nil) }
+    if !python && !shell && ["-e", "-E", "--eval", "--print"].contains(a) { return ("inline code", nil) }
     if !a.hasPrefix("-") && !a.hasPrefix("+") { break }
-    i += takesValue.contains(a) ? 2 : 1
+    if takesValue.contains(a) { i += 2; continue }
+    if python && a == "-X" { known = false; i += 2; continue }
+    if !plain.contains(a) { known = false }
+    i += 1
   }
   guard i < argv.count else { return ("", nil) }
   let file = argv[i].hasPrefix("/") ? argv[i] : folder + "/" + argv[i]
-  guard let d = fm.contents(atPath: file) else { return (argv[i], nil) }
-  return (argv[i], whole + "|" + sha(d))
+  guard known, let h = hashFile(file, 8 << 20) else { return (argv[i], nil) }
+  return (argv[i], whole + "|" + h)
 }
 
 struct Prog { var pid: Int32; var path, name, task, folder, user, parent: String; var maker: Maker; var codeID: String? = nil
@@ -146,7 +166,7 @@ struct Prog { var pid: Int32; var path, name, task, folder, user, parent: String
     if path.isEmpty { return "unknown:\(name)|\(folder)" }     // never let unidentified programs share one identity
     if isGeneric(path) { return "cmd:\(path)|\(codeID ?? "unidentified " + task)|\(folder)" }
     if maker.signed { return "app:\(maker.team)|\(maker.ident)" }
-    let h = (try? Data(contentsOf: URL(fileURLWithPath: path), options: .alwaysMapped)).map(sha) ?? "unreadable"
+    let h = hashFile(path, 2 << 30) ?? "unreadable"
     return "file:\(path)|\(h)"
   }
   var whoRow: Row { isGeneric(path) ? Row(icon: "app.badge", label: "Who", value: task.isEmpty ? name : "\(clean(task, 60)), run by \(name)", sub: "A script or tool. Its maker cannot be confirmed") : Row(icon: "app.badge", label: "Who", value: "\(name), " + (maker.name == "unknown maker" ? "unknown maker" : "made by \(maker.name)"), sub: maker.note) }
